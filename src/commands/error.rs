@@ -545,11 +545,7 @@ impl ErrorCollector {
 
         // Skip low MAPQ
         let mapq = record.mapping_quality().map_or(0, |m| m.get());
-        if mapq < self.min_mapq {
-            return false;
-        }
-
-        true
+        mapq >= self.min_mapq
     }
 
     /// Convert accumulators to sorted metric rows and write TSV output.
