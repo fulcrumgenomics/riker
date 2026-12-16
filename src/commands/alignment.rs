@@ -749,11 +749,7 @@ fn is_chimeric_pair(record: &RikerRecord, max_insert_size: u32) -> bool {
     }
 
     // SA tag (split-read / chimeric alignment within one end).
-    if record.has_aux_tag(*b"SA") {
-        return true;
-    }
-
-    false
+    record.has_aux_tag(*b"SA")
 }
 
 // ─── Bad-cycle tracking ───────────────────────────────────────────────────────
