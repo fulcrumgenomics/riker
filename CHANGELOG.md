@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The `error` command counts each base and deletion once when run with `--intervals`.** With several intervals on a contig, it could leave out a read whose overlapping mate starts past the end of an interval, count a read twice, or count the bases of overlapping intervals twice. It also left out a deletion when the base before it was outside the interval; Picard counts it. The `multi` command was not affected.
+- **The `error` command no longer fails on a contig whose name ends in a colon and digits**, like the HLA contigs of hg38.
+
 ## [0.5.1] - 2026-12-16
 
 ### Added

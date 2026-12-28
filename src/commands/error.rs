@@ -2,10 +2,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use bitvec::prelude::*;
 use clap::Args;
-use noodles::core::Region;
+use noodles::core::{Position, Region};
 use noodles::sam::Header;
 use noodles::sam::alignment::record::cigar::op::Kind;
 use riker_derive::MetricDocs;
@@ -17,6 +17,7 @@ use crate::collector::Collector;
 use crate::commands::command::Command;
 use crate::commands::common::{InputOptions, OutputOptions};
 use crate::fasta::Fasta;
+use crate::intervals::Intervals;
 use crate::metrics::{serialize_f64_2dp, serialize_f64_6dp, write_tsv};
 use crate::path_util::append_extension;
 use crate::progress::ProgressLogger;
@@ -200,38 +201,6 @@ pub struct Error {
     pub options: ErrorOptions,
 }
 
-impl Error {
-    /// Build intervals from a file or auto-generate one per contig from the sequence dictionary.
-    #[expect(clippy::cast_possible_truncation, reason = "contig lengths fit in u32")]
-    #[expect(clippy::type_complexity, reason = "internal helper, tuple is clear in context")]
-    fn build_intervals(
-        options: &ErrorOptions,
-        dict: &SequenceDictionary,
-    ) -> Result<(Option<crate::intervals::Intervals>, Vec<(String, u32, u32)>)> {
-        let parsed = options
-            .intervals
-            .as_ref()
-            .map(|p| crate::intervals::Intervals::from_path(p, dict.clone()))
-            .transpose()?;
-
-        let intervals = if let Some(ref ivs) = parsed {
-            let mut result = Vec::new();
-            for ref_id in 0..dict.len() {
-                if let Some(meta) = dict.get_by_index(ref_id) {
-                    for interval in ivs.get_contig(ref_id) {
-                        result.push((meta.name().to_string(), interval.start, interval.end));
-                    }
-                }
-            }
-            result
-        } else {
-            dict.iter().map(|meta| (meta.name().to_string(), 0u32, meta.length() as u32)).collect()
-        };
-
-        Ok((parsed, intervals))
-    }
-}
-
 /// Ensure the reference FASTA at `ref_path` has a sibling `.fai` index,
 /// erroring with a `samtools faidx` hint if it does not.
 fn validate_fasta_index(ref_path: &Path) -> Result<()> {
@@ -274,110 +243,76 @@ impl Command for Error {
         // sample directly from the header here.
         collector.sample = crate::sam::derive_sample(&self.input.input, &header);
 
-        let (parsed_intervals, intervals) = Self::build_intervals(&self.options, &dict)?;
+        let intervals = self
+            .options
+            .intervals
+            .as_ref()
+            .map(|path| Intervals::from_path(path, dict.clone()))
+            .transpose()?;
 
         // Pre-load variant masks from VCF if provided
         if let Some(vcf_path) = &self.options.vcf {
             let mut vcf = IndexedVcf::from_path(vcf_path)?;
             collector.variant_masks =
-                crate::vcf::load_variant_masks(&mut vcf, &dict, parsed_intervals.as_ref())?;
+                crate::vcf::load_variant_masks(&mut vcf, &dict, intervals.as_ref())?;
             // vcf is dropped here — never stored on collector
         }
 
-        log::info!("Processing {} intervals across {} contigs", intervals.len(), dict.len());
+        let interval_count = intervals.as_ref().map_or(dict.len(), Intervals::count);
+        log::info!("Processing {interval_count} intervals across {} contigs", dict.len());
 
         let mut progress = ProgressLogger::new("error", "reads", 1_000_000);
         let mut total_records = 0u64;
-        let mut contig_cache = ContigCache { name: String::new(), bases: Vec::new() };
-        // Tracks the most recently built region so trailing orphans on the
-        // previous contig can be flushed against the correct reference.
-        let mut prev_region: Option<(String, RegionContext)> = None;
 
-        for (contig_name, start, end) in &intervals {
-            // Contig transition: drain leftover orphans against the previous
-            // contig's last region before swapping in one for the new contig.
-            // Without this, `flush_behind` at the end of the new interval
-            // would drain those orphans (their `mate_ref_id` is strictly less
-            // than the new `ref_id`) and compare their bases against the
-            // wrong reference.
-            if let Some((prev_contig, region)) = prev_region.as_ref()
-                && prev_contig != contig_name
-            {
-                for orphan in collector.mate_buffer.flush() {
-                    collector.process_record(&orphan, region, None);
-                }
+        for contig in dict.iter() {
+            let (ref_id, contig_len) = (contig.index(), contig.length() as u32);
+            let mut spans = match &intervals {
+                Some(ivs) => ivs.get_contig(ref_id).iter().map(|iv| (iv.start, iv.end)).collect(),
+                None => vec![(0, contig_len)],
+            };
+            spans.retain(|(start, end)| start < end);
+            if spans.is_empty() {
+                continue;
             }
 
-            // Load region context (reference bases + pre-loaded variant masks)
             let region = RegionContext::new(
-                contig_name,
-                *start,
-                *end,
+                contig.name(),
+                contig_len,
+                ref_id,
                 &mut collector.reference,
-                collector.variant_masks.get(contig_name.as_str()),
-                &mut contig_cache,
+                collector.variant_masks.get(contig.name()),
+                intervals.as_ref(),
             )?;
 
-            // Query BAM for this region
-            let region_str = if *start == 0
-                && *end >= dict.get_by_name(contig_name).map_or(0, |m| m.length() as u32)
-            {
-                contig_name.clone()
-            } else {
-                format!("{contig_name}:{}-{end}", start + 1)
-            };
-            let query_region: Region = region_str
-                .parse()
-                .with_context(|| format!("Failed to parse region: {region_str}"))?;
+            let mut queried_to = 0;
+            for (start, end) in spans {
+                let first = Position::try_from(start as usize + 1)?;
+                let last = Position::try_from(end as usize)?;
+                let query_region = Region::new(contig.name(), first..=last);
 
-            let requirements = collector.field_needs();
-            alignment_reader.query_for_each(&query_region, &requirements, |record| {
-                if !collector.passes_filters(record) {
-                    return Ok(());
-                }
-
-                total_records += 1;
-                progress.record_with(record, &header);
-
-                match collector.mate_buffer.accept(record) {
-                    MateAction::Buffered => {}
-                    MateAction::Alone => {
-                        collector.process_record(record, &region, None);
+                let requirements = collector.field_needs();
+                alignment_reader.query_for_each(&query_region, &requirements, |record| {
+                    // A read that starts before `queried_to` was returned by an earlier query.
+                    if record.alignment_start().is_some_and(|start| start.get() <= queried_to)
+                        || !collector.passes_filters(record)
+                    {
+                        return Ok(());
                     }
-                    MateAction::PairWith(mate) => {
-                        let mate_bases = build_aligned_bases(&mate, collector.min_bq);
-                        let record_bases = build_aligned_bases(record, collector.min_bq);
-                        collector.process_record(&mate, &region, Some(&record_bases));
-                        collector.process_record(record, &region, Some(&mate_bases));
-                    }
-                }
-                Ok(())
-            })?;
 
-            // Flush orphans whose mate is behind the interval end — their
-            // mates won't arrive in subsequent same-contig intervals either.
-            // The interval was derived from the same sequence dictionary, so
-            // a lookup miss here is a logic error we want to surface loudly
-            // rather than silently flush against ref_id=0.
-            let ref_id = dict
-                .get_by_name(contig_name)
-                .map(crate::sequence_dict::SequenceMetadata::index)
-                .with_context(|| {
-                    format!("contig {contig_name} not found in sequence dictionary")
+                    total_records += 1;
+                    progress.record_with(record, &header);
+                    collector.accept_in_region(record, &region);
+                    Ok(())
                 })?;
-            for orphan in collector.mate_buffer.flush_behind(ref_id, *end) {
-                collector.process_record(&orphan, &region, None);
+
+                for orphan in collector.mate_buffer.flush_behind(ref_id, end) {
+                    collector.process_record(&orphan, &region, None);
+                }
+                queried_to = queried_to.max(end as usize);
             }
 
-            prev_region = Some((contig_name.clone(), region));
-        }
-
-        // Flush any trailing orphans against the last region, mirroring the
-        // Collector path's `finish()` — they live on the final contig and
-        // should still contribute to its mismatch/indel counts.
-        if let Some((_, region)) = prev_region.as_ref() {
             for orphan in collector.mate_buffer.flush() {
-                collector.process_record(&orphan, region, None);
+                collector.process_record(&orphan, &region, None);
             }
         }
 
@@ -432,11 +367,10 @@ pub struct ErrorCollector {
 
     // For Collector trait (sequential processing)
     dict: Option<SequenceDictionary>,
-    intervals: Option<crate::intervals::Intervals>,
+    intervals: Option<Intervals>,
     interval_path: Option<PathBuf>,
     current_ref_id: Option<usize>,
     current_region: Option<RegionContext>,
-    contig_cache: ContigCache,
 }
 
 impl ErrorCollector {
@@ -493,7 +427,6 @@ impl ErrorCollector {
             interval_path: options.intervals.clone(),
             current_ref_id: None,
             current_region: None,
-            contig_cache: ContigCache { name: String::new(), bases: Vec::new() },
         })
     }
 
@@ -641,6 +574,22 @@ impl ErrorCollector {
         log::info!("Wrote indel metrics to:    {}", self.indel_path.display());
 
         Ok(())
+    }
+
+    /// Process a record, or hold it until its overlapping mate arrives.
+    fn accept_in_region(&mut self, record: &RikerRecord, region: &RegionContext) {
+        match self.mate_buffer.accept(record) {
+            MateAction::Buffered => {}
+            MateAction::Alone => {
+                self.process_record(record, region, None);
+            }
+            MateAction::PairWith(mate) => {
+                let mate_bases = build_aligned_bases(&mate, self.min_bq);
+                let record_bases = build_aligned_bases(record, self.min_bq);
+                self.process_record(&mate, region, Some(&record_bases));
+                self.process_record(record, region, Some(&mate_bases));
+            }
+        }
     }
 
     /// Walk a record's CIGAR and process all aligned bases and indel events.
@@ -984,8 +933,7 @@ impl Collector for ErrorCollector {
         self.sample = crate::sam::derive_sample(&self.input_path, header);
         let dict = SequenceDictionary::from(header);
         if let Some(interval_path) = &self.interval_path {
-            self.intervals =
-                Some(crate::intervals::Intervals::from_path(interval_path, dict.clone())?);
+            self.intervals = Some(Intervals::from_path(interval_path, dict.clone())?);
         }
         if let Some(vcf_path) = &self.vcf_path {
             let mut vcf = IndexedVcf::from_path(vcf_path)?;
@@ -1036,14 +984,13 @@ impl Collector for ErrorCollector {
             let contig_name = meta.name();
             let contig_len = meta.length() as u32;
 
-            self.current_region = Some(RegionContext::new_for_contig(
+            self.current_region = Some(RegionContext::new(
                 contig_name,
                 contig_len,
                 ref_id,
                 &mut self.reference,
                 self.variant_masks.get(contig_name),
                 self.intervals.as_ref(),
-                &mut self.contig_cache,
             )?);
             self.current_ref_id = Some(ref_id);
         }
@@ -1057,18 +1004,7 @@ impl Collector for ErrorCollector {
         // This is zero-cost (Option take/replace is just pointer swaps).
         let region = self.current_region.take().unwrap();
 
-        match self.mate_buffer.accept(record) {
-            MateAction::Buffered => {}
-            MateAction::Alone => {
-                self.process_record(record, &region, None);
-            }
-            MateAction::PairWith(mate) => {
-                let mate_bases = build_aligned_bases(&mate, self.min_bq);
-                let record_bases = build_aligned_bases(record, self.min_bq);
-                self.process_record(&mate, &region, Some(&record_bases));
-                self.process_record(record, &region, Some(&mate_bases));
-            }
-        }
+        self.accept_in_region(record, &region);
 
         self.current_region = Some(region);
 
@@ -1594,73 +1530,32 @@ impl StringInterner {
     }
 }
 
-/// Precomputed reference data for a genomic interval.
+/// Precomputed reference data for a contig.
 pub struct RegionContext {
-    /// 0-based start position (inclusive) on the reference.
-    pub start: u32,
     /// 0-based end position (exclusive) on the reference.
     pub end: u32,
-    /// Uppercase reference bases for this region (length = end - start).
+    /// Uppercase reference bases.
     pub bases: Vec<u8>,
-    /// Variant sites within this region (set bits = excluded positions).
+    /// Known variant sites and positions outside the intervals (set bits = excluded positions).
     pub excluded: BitVec,
 }
 
 impl RegionContext {
-    /// Create a new region context by loading reference bases and variant sites.
-    ///
-    /// When `contig_cache` is provided and already holds the requested contig,
-    /// the cached bases are reused instead of re-reading the FASTA.
-    /// `contig_variant_mask` is the pre-loaded full-contig variant mask; the
-    /// region `[start, end)` is sliced from it internally.
-    fn new(
-        contig_name: &str,
-        start: u32,
-        end: u32,
-        fasta: &mut Fasta,
-        contig_variant_mask: Option<&BitVec>,
-        contig_cache: &mut ContigCache,
-    ) -> Result<Self> {
-        // Reload if this is a different contig than what's cached
-        if contig_cache.name != contig_name {
-            contig_cache.bases = fasta.load_contig(contig_name, true)?;
-            contig_cache.name = contig_name.to_string();
-        }
-
-        let start_usize = start as usize;
-        let end_usize = (end as usize).min(contig_cache.bases.len());
-        let bases = contig_cache.bases[start_usize..end_usize].to_vec();
-
-        // Slice variant mask for this region if available
-        let excluded = if let Some(mask) = contig_variant_mask {
-            mask[start_usize..end_usize].to_bitvec()
-        } else {
-            bitvec![0; bases.len()]
-        };
-
-        Ok(Self { start, end, bases, excluded })
-    }
-
-    /// Create a region context covering an entire contig, for the Collector path.
+    /// Create a region context covering an entire contig.
     ///
     /// Loads the full contig from the reference and builds a combined exclusion
     /// `BitVec` that marks positions outside intervals (if provided) and known
     /// variant sites from the pre-loaded variant mask.
-    fn new_for_contig(
+    fn new(
         contig_name: &str,
         contig_len: u32,
         ref_id: usize,
         fasta: &mut Fasta,
         contig_variant_mask: Option<&BitVec>,
-        intervals: Option<&crate::intervals::Intervals>,
-        contig_cache: &mut ContigCache,
+        intervals: Option<&Intervals>,
     ) -> Result<Self> {
-        // Load reference bases (using contig cache)
-        if contig_cache.name != contig_name {
-            contig_cache.bases = fasta.load_contig(contig_name, true)?;
-            contig_cache.name = contig_name.to_string();
-        }
-        let bases = contig_cache.bases[..contig_len as usize].to_vec();
+        let mut bases = fasta.load_contig(contig_name, true)?;
+        bases.truncate(contig_len as usize);
 
         // Build combined exclusion BitVec
         let mut excluded = if let Some(ivs) = intervals {
@@ -1674,32 +1569,23 @@ impl RegionContext {
             excluded |= mask;
         }
 
-        Ok(Self { start: 0, end: contig_len, bases, excluded })
+        Ok(Self { end: contig_len, bases, excluded })
     }
 
     /// Get the reference base at a genomic position (0-based).
     fn ref_base(&self, ref_pos: u32) -> u8 {
-        let offset = (ref_pos - self.start) as usize;
-        self.bases.get(offset).copied().unwrap_or(b'N')
+        self.bases.get(ref_pos as usize).copied().unwrap_or(b'N')
     }
 
-    /// Check if a genomic position is excluded (known variant site).
+    /// Check if a genomic position is a known variant site or outside the intervals.
     fn is_excluded(&self, ref_pos: u32) -> bool {
-        let offset = (ref_pos - self.start) as usize;
-        self.excluded.get(offset).is_some_and(|b| *b)
+        self.excluded.get(ref_pos as usize).is_some_and(|b| *b)
     }
 
-    /// Check if a genomic position is within this region.
+    /// Check if a genomic position is within this contig.
     fn contains(&self, ref_pos: u32) -> bool {
-        ref_pos >= self.start && ref_pos < self.end
+        ref_pos < self.end
     }
-}
-
-/// Cache for the most recently loaded reference contig, avoiding redundant FASTA
-/// I/O when multiple intervals fall on the same contig.
-struct ContigCache {
-    name: String,
-    bases: Vec<u8>,
 }
 
 /// Cached per-read covariate values that are constant across all bases in a read.

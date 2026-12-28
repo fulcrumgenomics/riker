@@ -1021,13 +1021,8 @@ fn test_insertion_at_read_start_no_anchor() {
 /// outside the chr1 interval, so it never appears in the query and the buffered
 /// mate stays orphaned across the contig boundary.
 ///
-/// Under the bug, the end-of-chr2 `flush_behind(chr2, 200)` drains read1 (its
-/// `mate_ref_id=chr1 < chr2`) and runs it through the chr2 region. All 50 A-bases
-/// then get compared against chr2's G reference, inflating `error_bases` to 50.
-///
-/// Correctly handled, the orphan is flushed against chr1's *last* region before
-/// swapping to chr2; the 15 positions inside `[0, 15)` match A-vs-A and the remaining
-/// 35 positions are skipped by `RegionContext::contains`, so `error_bases` is 0.
+/// Only the 15 positions inside `[0, 15)` count, and they match chr1's A bases. Checked against
+/// chr2's G bases they would all be errors.
 #[test]
 fn test_cross_contig_orphan_not_processed_against_wrong_contig() {
     let fasta = FastaBuilder::new().contig("chr1", vec![b'A'; 200]).contig("chr2", vec![b'G'; 200]);
@@ -1056,6 +1051,159 @@ fn test_cross_contig_orphan_not_processed_against_wrong_contig() {
         all_row.error_bases, 0,
         "orphan on chr1 must not be compared against chr2's reference bases"
     );
+}
+
+/// A read is counted in its interval when its mate starts past the end of that interval.
+#[test]
+fn test_read_with_mate_past_interval_end_is_counted() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(pair("pair").at("chr1", 101, 141).len(50).matching_ref(&fasta).r1(|r| r.sub(5, b'G')));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+    let bed = BedBuilder::new()
+        .interval("chr1", 90, 120)
+        .interval("chr1", 500, 600)
+        .to_temp_bed()
+        .unwrap();
+
+    let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
+    let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+    let all = all_mismatch(&rows);
+    assert_eq!(all.total_bases, 20);
+    assert_eq!(all.error_bases, 1);
+}
+
+/// A read that reaches into two intervals is counted once in each, and is only compared with its
+/// mate in the interval they share.
+#[test]
+fn test_read_in_two_intervals_is_paired_with_its_mate() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(pair("pair").at("chr1", 101, 102).len(50).matching_ref(&fasta).r1(|r| r.sub(45, b'G')));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+    let bed = BedBuilder::new()
+        .interval("chr1", 90, 101)
+        .interval("chr1", 130, 160)
+        .to_temp_bed()
+        .unwrap();
+
+    let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
+    let prefix = run_opts(bam.path(), ref_file.path(), options);
+
+    // The first base of read 1 in the first interval, then 20 and 21 bases in the second.
+    let rows = mismatch_rows(&prefix);
+    let all = all_mismatch(&rows);
+    assert_eq!(all.total_bases, 42);
+    assert_eq!(all.error_bases, 1);
+
+    let overlaps = overlap_rows(&prefix);
+    let all = overlaps.iter().find(|r| r.stratifier == "all").unwrap();
+    assert_eq!(all.overlapping_read_bases, 40);
+    assert_eq!(all.bases_mismatching_ref_and_mate, 1);
+}
+
+/// Bases in overlapping intervals are counted once.
+#[test]
+fn test_overlapping_intervals_count_bases_once() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 101).len(50).matching_ref(&fasta).sub(25, b'G'));
+    sam.add(read().at("chr1", 131).len(50).matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+    let bed = BedBuilder::new()
+        .interval("chr1", 90, 200)
+        .interval("chr1", 110, 120)
+        .interval("chr1", 125, 160)
+        .to_temp_bed()
+        .unwrap();
+
+    let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
+    let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+    let all = all_mismatch(&rows);
+    assert_eq!(all.total_bases, 100);
+    assert_eq!(all.error_bases, 1);
+}
+
+/// A deletion is counted when any deleted base is in an interval, as in Picard.
+#[test]
+fn test_deletion_starting_before_interval_is_counted() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    // Deletes 0-based positions 150 to 159.
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 101).cigar("50M10D50M").matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    for (start, end, deletions) in
+        [(140, 150, 0), (140, 155, 1), (152, 156, 1), (150, 210, 1), (155, 210, 1), (160, 210, 0)]
+    {
+        let bed = BedBuilder::new().interval("chr1", start, end).to_temp_bed().unwrap();
+        let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
+        let rows = indel_rows(&run_opts(bam.path(), ref_file.path(), options));
+        assert_eq!(all_indel(&rows).num_deletions, deletions, "interval {start}-{end}");
+    }
+}
+
+/// A deletion that reaches into two intervals is one event, so it is counted once.
+#[test]
+fn test_deletion_across_two_intervals_is_counted_once() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 101).cigar("50M10D50M").matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+    let bed = BedBuilder::new()
+        .interval("chr1", 140, 153)
+        .interval("chr1", 157, 210)
+        .to_temp_bed()
+        .unwrap();
+
+    let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
+    let rows = indel_rows(&run_opts(bam.path(), ref_file.path(), options));
+    assert_eq!(all_indel(&rows).num_deletions, 1);
+}
+
+/// A read past an empty interval is still counted.
+#[test]
+fn test_read_past_empty_interval_is_counted() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 91).len(50).matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+    let bed = BedBuilder::new()
+        .interval("chr1", 100, 100)
+        .interval("chr1", 120, 160)
+        .to_temp_bed()
+        .unwrap();
+
+    let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
+    let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+    assert_eq!(all_mismatch(&rows).total_bases, 20);
+}
+
+/// A contig name can end in a colon and digits, like the HLA contigs of hg38.
+#[test]
+fn test_contig_name_with_colons() {
+    let name = "HLA-A*01:01:01:01";
+    let fasta = FastaBuilder::new().contig(name, b"ACGT".repeat(50));
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[(name, 200)]);
+    sam.add(read().at(name, 101).len(50).matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    let rows = mismatch_rows(&run(bam.path(), ref_file.path(), vec![]));
+    assert_eq!(all_mismatch(&rows).total_bases, 50);
 }
 
 // ─── Known-sites (VCF) masking tests ────────────────────────────────────────
