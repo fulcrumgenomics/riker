@@ -151,7 +151,15 @@ Both `--min-mapq` and `--exclude-intervals` are applied **per read, not per temp
 
 **riker** skips insertions that have no preceding aligned base (no anchor position), since there is no reference context for stratification.
 
-**Impact:** Picard reports slightly more insertions and inserted bases than riker. The difference is small — typically a few hundred events out of tens of thousands. Deletion counts are unaffected and match exactly between the tools.
+**Impact:** Picard reports slightly more insertions and inserted bases than riker. The difference is small — typically a few hundred events out of tens of thousands. Deletion counts are unaffected.
+
+### Deletions across two intervals
+
+**Picard** counts a deletion that reaches into two intervals once per interval.
+
+**riker** counts it once, because it is a single event in the read.
+
+**Impact:** Only deletions longer than the gap between two intervals are affected.
 
 ### Q-score computation
 

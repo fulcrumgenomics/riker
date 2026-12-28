@@ -158,7 +158,9 @@ etc.) are declared per-command, not shared.
 The `error` command (`src/commands/error.rs`) has a unique dual execution path:
 
 - **Standalone** (`riker error`): Uses `IndexedAlignmentReader` for per-region queries. Faster for solo runs.
-- **Multi** (`riker multi --tools error`): Implements the `Collector` trait, receiving records sequentially. Loads full-contig `RegionContext` on contig transitions.
+- **Multi** (`riker multi --tools error`): Implements the `Collector` trait, receiving records sequentially.
+
+Both check reads against a full-contig `RegionContext`, with the positions outside the intervals masked.
 
 Performance-critical design choices (benchmarked):
 - `CovariateValue` enum is deliberately 8 bytes — do not add larger variants without benchmarking
