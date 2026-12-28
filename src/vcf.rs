@@ -95,10 +95,11 @@ impl IndexedVcf {
     ///
     /// Returns a `BitVec` of length `end - start` where set bits indicate
     /// positions with known variants (relative to the region start).
-    /// `start` and `end` are 0-based half-open coordinates.
+    /// `start` and `end` are 0-based half-open coordinates. No bits are set for a
+    /// contig that the header declares but that has no records.
     ///
     /// # Errors
-    /// Returns an error if the query fails.
+    /// Returns an error if the file does not list the contig or the query fails.
     pub fn load_region(&mut self, contig: &str, start: u32, end: u32) -> Result<BitVec> {
         let len = (end - start) as usize;
         let mut bits = bitvec![0; len];
@@ -110,6 +111,13 @@ impl IndexedVcf {
 
         match &mut self.inner {
             VariantReaderInner::Vcf { reader, header } => {
+                // A VCF index lists only the contigs that have records.
+                let is_indexed = reader.index().header().is_none_or(|index| {
+                    index.reference_sequence_names().contains(contig.as_bytes())
+                });
+                if !is_indexed && header.contigs().contains_key(contig) {
+                    return Ok(bits);
+                }
                 let query = reader
                     .query(header, &region)
                     .with_context(|| format!("Failed to query VCF for region: {region}"))?;
@@ -201,4 +209,46 @@ pub fn load_variant_masks(
         masks.insert(meta.name().to_string(), bits);
     }
     Ok(masks)
+}
+
+#[cfg(test)]
+mod tests {
+    use noodles::csi;
+
+    use super::*;
+    use crate::test_support::VcfBuilder;
+
+    /// Declares `chr1` and `chr2` but has a single SNP, at `chr2:105`.
+    fn variant_on_chr2_only() -> VcfBuilder {
+        let mut vcf = VcfBuilder::with_contigs(&[("chr1", 1000), ("chr2", 1000)]);
+        vcf.add("chr2", 105, "C").alt("T");
+        vcf
+    }
+
+    #[test]
+    fn contig_without_records_is_unmasked() {
+        let tmp = variant_on_chr2_only().to_temp_vcf().unwrap();
+        let mut vcf = IndexedVcf::from_path(tmp.path()).unwrap();
+        let chr1 = vcf.load_region("chr1", 0, 1000).unwrap();
+        let chr2 = vcf.load_region("chr2", 0, 1000).unwrap();
+        assert_eq!(chr1.len(), 1000);
+        assert!(chr1.not_any());
+        assert_eq!(chr2.iter_ones().collect::<Vec<_>>(), [104]);
+    }
+
+    #[test]
+    fn contig_missing_from_the_header_is_an_error() {
+        let tmp = variant_on_chr2_only().to_temp_vcf().unwrap();
+        let mut vcf = IndexedVcf::from_path(tmp.path()).unwrap();
+        assert!(vcf.load_region("1", 0, 1000).is_err());
+    }
+
+    #[test]
+    fn index_without_contig_names_is_an_error() {
+        let tmp = variant_on_chr2_only().to_temp_vcf().unwrap();
+        std::fs::remove_file(append_extension(tmp.path(), ".tbi")).unwrap();
+        csi::fs::write(append_extension(tmp.path(), ".csi"), &csi::Index::default()).unwrap();
+        let mut vcf = IndexedVcf::from_path(tmp.path()).unwrap();
+        assert!(vcf.load_region("chr1", 0, 1000).is_err());
+    }
 }
