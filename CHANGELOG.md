@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- **`error` is faster, most of all when it stratifies by read or by cycle.** It used to look up every stratifier group's counts for each base. Groups that don't change within a read, such as `read_num` or `strand`, are now looked up once per read, and groups that change only with the cycle, such as `read_num,cycle`, use a table of cycles. Aligned stretches outside `--intervals` are no longer compared base by base. The output is the same.
+
 ### Fixed
 
 - **The `error` command counts each base and deletion once when run with `--intervals`.** With several intervals on a contig, it could leave out a read whose overlapping mate starts past the end of an interval, count a read twice, or count the bases of overlapping intervals twice. It also left out a deletion when the base before it was outside the interval; Picard counts it. The `multi` command was not affected.

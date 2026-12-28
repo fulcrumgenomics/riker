@@ -365,6 +365,9 @@ pub struct ErrorCollector {
     // Accumulators — one per stratifier group
     accumulators: Vec<GroupAccumulators>,
 
+    // The aligned bases of the current read, kept to reuse the allocation
+    bases: Vec<AlignedBase>,
+
     // For Collector trait (sequential processing)
     dict: Option<SequenceDictionary>,
     intervals: Option<Intervals>,
@@ -422,6 +425,7 @@ impl ErrorCollector {
             mate_buffer: MateBuffer::new(),
             interner: StringInterner::new(),
             accumulators,
+            bases: Vec::new(),
             dict: None,
             intervals: None,
             interval_path: options.intervals.clone(),
@@ -497,7 +501,8 @@ impl ErrorCollector {
             // Sort entries by formatted key for deterministic output.
             // `sort_by_cached_key` formats each key exactly once rather than
             // allocating a String on every comparison.
-            let mut entries: Vec<_> = accum.accums.iter().collect();
+            let mut entries: Vec<_> =
+                accum.slots.iter().map(|(key, &slot)| (key, &accum.accums[slot])).collect();
             entries.sort_by_cached_key(|(key, _)| key.format(&self.interner));
 
             for (key, combined) in &entries {
@@ -594,9 +599,9 @@ impl ErrorCollector {
 
     /// Walk a record's CIGAR and process all aligned bases and indel events.
     ///
-    /// For each aligned (M/=/X) base, calls `process_aligned_base` to accumulate
-    /// mismatch, indel total, and overlap metrics. For each insertion or deletion,
-    /// calls `process_indel`.
+    /// Compares each aligned (M/=/X) base with `compare_base`, then adds them all to the
+    /// mismatch, indel total, and overlap metrics with `count_bases`. For each insertion
+    /// or deletion, calls `process_indel`.
     ///
     /// `mate_bases` is an optional sorted slice of `(ref_pos, read_base)` pairs
     /// from the overlapping mate read, used for overlap error classification.
@@ -605,8 +610,6 @@ impl ErrorCollector {
         clippy::cast_possible_truncation,
         reason = "genomic positions and read lengths fit in u32"
     )]
-    #[expect(clippy::cast_sign_loss, reason = "cycle is always positive after arithmetic")]
-    #[expect(clippy::cast_possible_wrap, reason = "cycle values fit in i32")]
     #[expect(
         clippy::too_many_lines,
         reason = "CIGAR walk with inline processing is clearest as one function"
@@ -633,8 +636,10 @@ impl ErrorCollector {
 
         let mut ref_pos = alignment_start;
         let mut read_pos: usize = 0;
-        let mut cycle: u32 = if is_reverse { read_len as u32 } else { 1 };
-        let cycle_dir: i32 = if is_reverse { -1 } else { 1 };
+        // `read_len` is 0 for a read without a stored sequence.
+        let cycle_at = |read_pos: usize| {
+            if is_reverse { read_len.wrapping_sub(read_pos) as u32 } else { read_pos as u32 + 1 }
+        };
         let mut mate_scan_idx: usize = 0;
 
         // Track the last valid anchor position for indels
@@ -642,36 +647,43 @@ impl ErrorCollector {
         let mut last_anchor_ref_pos: Option<u32> = None;
         let mut last_anchor_cycle: Option<u32> = None;
 
+        let seq = record.sequence();
+        let quals: &[u8] = record.quality_scores();
+        let mut bases = std::mem::take(&mut self.bases);
+        bases.clear();
+
         for op in record.cigar_ops() {
             let kind = op.kind();
             let len = op.len();
 
             match kind {
                 Kind::Match | Kind::SequenceMatch | Kind::SequenceMismatch => {
-                    for _ in 0..len {
-                        self.process_aligned_base(
-                            record,
-                            read_pos,
-                            ref_pos,
-                            region,
-                            cycle,
-                            mate_bases,
-                            &mut mate_scan_idx,
-                            &read_cache,
-                            &mut base_cache,
-                        );
-                        last_anchor_read_offset = Some(read_pos);
-                        last_anchor_ref_pos = Some(ref_pos);
-                        last_anchor_cycle = Some(cycle);
-                        ref_pos += 1;
-                        read_pos += 1;
-                        cycle = (cycle as i32 + cycle_dir) as u32;
+                    if !region.is_all_excluded(ref_pos, len) {
+                        for i in 0..len {
+                            let base = self.compare_base(
+                                seq,
+                                quals,
+                                read_pos + i,
+                                ref_pos + i as u32,
+                                region,
+                                cycle_at(read_pos + i),
+                                mate_bases,
+                                &mut mate_scan_idx,
+                            );
+                            bases.extend(base);
+                        }
                     }
+                    if let Some(last) = len.checked_sub(1) {
+                        last_anchor_read_offset = Some(read_pos + last);
+                        last_anchor_ref_pos = Some(ref_pos + last as u32);
+                        last_anchor_cycle = Some(cycle_at(read_pos + last));
+                    }
+                    ref_pos += len as u32;
+                    read_pos += len;
                 }
                 Kind::Insertion => {
                     // Skip the entire insertion if the first inserted base
                     // fails the base quality threshold.
-                    let quals = record.quality_scores();
                     let first_bq = quals.get(read_pos).copied().unwrap_or(0);
 
                     if first_bq >= self.min_bq {
@@ -701,18 +713,13 @@ impl ErrorCollector {
                             // for groups that have a key from the read-level cache.
                             for (group_idx, group) in self.groups.iter().enumerate() {
                                 if let Some(key) = group.key_from_cache(&base_cache) {
-                                    self.accumulators[group_idx]
-                                        .accums
-                                        .entry(key)
-                                        .or_default()
-                                        .mismatch
-                                        .total_bases += u64::from(bq_passing);
+                                    self.accumulators[group_idx].accum(key).mismatch.total_bases +=
+                                        u64::from(bq_passing);
                                 }
                             }
                         }
                     }
                     read_pos += len;
-                    cycle = (cycle as i32 + cycle_dir * len as i32) as u32;
                 }
                 Kind::Deletion => {
                     if let (Some(anchor_ro), Some(anchor_rp), Some(anchor_cy)) =
@@ -735,7 +742,6 @@ impl ErrorCollector {
                 }
                 Kind::SoftClip => {
                     read_pos += len;
-                    cycle = (cycle as i32 + cycle_dir * len as i32) as u32;
                 }
                 Kind::HardClip | Kind::Pad => {}
                 Kind::Skip => {
@@ -743,114 +749,114 @@ impl ErrorCollector {
                 }
             }
         }
+
+        self.count_bases(&bases, record, region, &read_cache, &mut base_cache);
+        self.bases = bases;
     }
 
-    /// Process a single aligned base for mismatch, indel total, and overlap metrics.
+    /// Add the aligned bases of a read to every stratifier group.
+    fn count_bases(
+        &mut self,
+        bases: &[AlignedBase],
+        record: &RikerRecord,
+        region: &RegionContext,
+        read_cache: &ReadLevelCache,
+        base_cache: &mut BaseCovariateCache,
+    ) {
+        if bases.is_empty() {
+            return;
+        }
+        let mut change_with_base = Vec::new();
+        for accumulator in &mut self.accumulators {
+            match accumulator.key_changes {
+                KeyChanges::Never => accumulator.add_read(bases, base_cache),
+                KeyChanges::WithCycle => accumulator.add_cycles(bases, base_cache),
+                KeyChanges::WithBase => change_with_base.push(accumulator),
+            }
+        }
+        if change_with_base.is_empty() {
+            return;
+        }
+        for base in bases {
+            base_cache.populate_base_level(
+                &self.base_level_stratifiers,
+                record,
+                base.read_offset as usize,
+                base.ref_pos,
+                region,
+                0, // indel_len = 0 for aligned bases
+                base.cycle,
+                read_cache,
+                &self.interner,
+            );
+            for accumulator in &mut change_with_base {
+                if let Some(key) = accumulator.group.key_from_cache(base_cache) {
+                    accumulator.accum(key).add_base(base);
+                }
+            }
+        }
+    }
+
+    /// Compare an aligned base with the reference and with the overlapping mate.
     ///
-    /// Skips the base if it falls outside the region, is excluded (known variant),
+    /// Returns `None` if the base falls outside the region, is excluded (known variant),
     /// fails the base quality threshold, or is an N base. For overlap, scans forward
     /// in the sorted `mate_bases` slice using `mate_scan_idx` as a cursor — this is
     /// O(1) amortized since both reads traverse reference positions in order.
     #[expect(clippy::too_many_arguments)]
-    fn process_aligned_base(
-        &mut self,
-        record: &RikerRecord,
+    #[expect(clippy::cast_possible_truncation, reason = "read lengths fit in u32")]
+    fn compare_base(
+        &self,
+        seq: &[u8],
+        quals: &[u8],
         read_offset: usize,
         ref_pos: u32,
         region: &RegionContext,
         cycle: u32,
         mate_bases: Option<&[(u32, u8)]>,
         mate_scan_idx: &mut usize,
-        read_cache: &ReadLevelCache,
-        base_cache: &mut BaseCovariateCache,
-    ) {
-        // Skip if outside region or excluded
+    ) -> Option<AlignedBase> {
         if !region.contains(ref_pos) || region.is_excluded(ref_pos) {
-            return;
+            return None;
         }
-
-        // Skip if base quality too low
-        let quals = record.quality_scores();
-        if read_offset < quals.len() && quals[read_offset] < self.min_bq {
-            return;
+        if quals.get(read_offset).is_some_and(|&qual| qual < self.min_bq) {
+            return None;
         }
-
-        let seq = record.sequence();
-        let read_base = match seq.get(read_offset) {
-            Some(&b) => b.to_ascii_uppercase(),
-            None => return,
-        };
+        let read_base = seq.get(read_offset)?.to_ascii_uppercase();
         let ref_base = region.ref_base(ref_pos);
 
         // Skip N bases — always skip read N; skip ref N unless picard-compat mode is on.
         // TEMPORARY (picard-compat): Picard counts bases at ref-N positions — remove later.
         if !is_valid_base(read_base) || (!self.picard_compat && !is_valid_base(ref_base)) {
-            return;
+            return None;
         }
 
-        let is_error = read_base != ref_base;
-
         // Find the mate's base at this ref_pos by scanning forward in the sorted slice
-        let overlap_mate_base = if let Some(mate_slice) = mate_bases {
+        let mate = mate_bases.and_then(|mate_slice| {
             while *mate_scan_idx < mate_slice.len() && mate_slice[*mate_scan_idx].0 < ref_pos {
                 *mate_scan_idx += 1;
             }
-            if *mate_scan_idx < mate_slice.len() && mate_slice[*mate_scan_idx].0 == ref_pos {
-                let b = mate_slice[*mate_scan_idx].1;
-                if is_valid_base(b) { Some(b) } else { None }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Update only base-level covariate slots (read-level already populated per-record)
-        base_cache.populate_base_level(
-            &self.base_level_stratifiers,
-            record,
-            read_offset,
-            ref_pos,
-            region,
-            0, // indel_len = 0 for aligned bases
-            cycle,
-            read_cache,
-            &self.interner,
-        );
-
-        // Then for each group, just look up precomputed values
-        for (group_idx, group) in self.groups.iter().enumerate() {
-            let Some(key) = group.key_from_cache(base_cache) else {
-                continue;
-            };
-
-            // Single lookup into the combined accumulator
-            let combined = self.accumulators[group_idx].accums.entry(key).or_default();
-
-            // Mismatch accumulation
-            combined.mismatch.total_bases += 1;
-            if is_error {
-                combined.mismatch.error_bases += 1;
-            }
-
-            // Indel accumulation (indel_len=0 for aligned bases counts toward total)
-            combined.indel.total_bases += 1;
-
-            // Overlap accumulation (if mate data available for this position)
-            if let Some(mate_base) = overlap_mate_base {
-                combined.overlap.overlapping_read_bases += 1;
-
-                if is_error {
-                    if mate_base == ref_base {
-                        combined.overlap.bases_mismatching_ref_and_mate += 1;
-                    } else if mate_base == read_base {
-                        combined.overlap.bases_matching_mate_but_not_ref += 1;
+            match mate_slice.get(*mate_scan_idx) {
+                Some(&(pos, base)) if pos == ref_pos && is_valid_base(base) => {
+                    Some(if base == ref_base {
+                        MateBase::Ref
+                    } else if base == read_base {
+                        MateBase::Read
                     } else {
-                        combined.overlap.bases_in_three_way_disagreement += 1;
-                    }
+                        MateBase::Neither
+                    })
                 }
+                _ => None,
             }
-        }
+        });
+
+        Some(AlignedBase {
+            read_offset: read_offset as u32,
+            ref_pos,
+            cycle,
+            is_error: read_base != ref_base,
+            mate,
+        })
     }
 
     /// Process an indel event (insertion or deletion).
@@ -911,7 +917,7 @@ impl ErrorCollector {
                 continue;
             };
 
-            let combined = self.accumulators[group_idx].accums.entry(key).or_default();
+            let combined = self.accumulators[group_idx].accum(key);
             if is_insertion {
                 combined.indel.num_insertions += 1;
                 combined.indel.num_inserted_bases += u64::from(indel_len);
@@ -1034,11 +1040,10 @@ impl Collector for ErrorCollector {
     }
 
     /// Per-base covariate stratification makes this by far the heaviest
-    /// collector: with the default `--stratify-by` set it measured ~100x `wgs`
-    /// per read (~22 us/read on a 12x WGS BAM). Its cost swings ~40x with the
-    /// stratifier set, so rather than a faithful (huge, config-specific) value,
-    /// this is set well above every other collector — enough to guarantee
-    /// `error` is always packed onto its own worker.
+    /// collector. Its cost depends on the stratifier set, so rather than a
+    /// faithful (huge, config-specific) value, this is set well above every
+    /// other collector — enough to guarantee `error` is always packed onto
+    /// its own worker.
     fn cost_hint(&self) -> u32 {
         500
     }
@@ -1406,6 +1411,13 @@ impl StratifierGroup {
         Ok(Self { stratifiers, name })
     }
 
+    /// Assemble the part of the key that is the same for every base of a read.
+    /// Returns None if any of its values is None.
+    fn read_level_key(&self, base_cache: &BaseCovariateCache) -> Option<CovariateKey> {
+        let read_level = self.stratifiers.iter().filter(|s| s.is_read_level());
+        read_level.map(|&s| base_cache.get(s)).collect::<Option<_>>().map(CovariateKey::Composite)
+    }
+
     /// Assemble a covariate key from precomputed values in the cache.
     /// Returns None if any required stratifier value is None.
     fn key_from_cache(&self, base_cache: &BaseCovariateCache) -> Option<CovariateKey> {
@@ -1580,6 +1592,12 @@ impl RegionContext {
     /// Check if a genomic position is a known variant site or outside the intervals.
     fn is_excluded(&self, ref_pos: u32) -> bool {
         self.excluded.get(ref_pos as usize).is_some_and(|b| *b)
+    }
+
+    /// Check if `is_excluded` is true for every position of a stretch.
+    fn is_all_excluded(&self, ref_pos: u32, len: usize) -> bool {
+        let start = ref_pos as usize;
+        self.excluded.get(start..start + len).is_some_and(BitSlice::all)
     }
 
     /// Check if a genomic position is within this contig.
@@ -1757,13 +1775,85 @@ impl BaseCovariateCache {
 /// indel, and overlap metrics.
 struct GroupAccumulators {
     group: StratifierGroup,
-    accums: HashMap<CovariateKey, CombinedAccum>,
+    key_changes: KeyChanges,
+    /// The position in `accums` of each key.
+    slots: HashMap<CovariateKey, usize>,
+    accums: Vec<CombinedAccum>,
+    /// For `KeyChanges::WithCycle`, the position in `accums` of each cycle, by the rest of the key.
+    cycle_slots: HashMap<CovariateKey, Vec<Option<usize>>>,
 }
 
 impl GroupAccumulators {
     fn new(group: StratifierGroup) -> Self {
-        Self { group, accums: HashMap::with_capacity_and_hasher(256, rustc_hash::FxBuildHasher) }
+        let mut base_level = group.stratifiers.iter().filter(|s| !s.is_read_level());
+        let key_changes = match (base_level.next(), base_level.next()) {
+            (None, _) => KeyChanges::Never,
+            (Some(Stratifier::Cycle), None) => KeyChanges::WithCycle,
+            _ => KeyChanges::WithBase,
+        };
+        Self {
+            group,
+            key_changes,
+            slots: HashMap::with_capacity_and_hasher(256, rustc_hash::FxBuildHasher),
+            accums: Vec::with_capacity(256),
+            cycle_slots: HashMap::default(),
+        }
     }
+
+    /// Count the bases of a read that all have the same key.
+    fn add_read(&mut self, bases: &[AlignedBase], base_cache: &BaseCovariateCache) {
+        if let Some(key) = self.group.key_from_cache(base_cache) {
+            let accum = self.accum(key);
+            for base in bases {
+                accum.add_base(base);
+            }
+        }
+    }
+
+    /// Count the bases of a read whose keys differ only by the cycle.
+    fn add_cycles(&mut self, bases: &[AlignedBase], base_cache: &mut BaseCovariateCache) {
+        let Some(last_cycle) = bases.iter().map(|base| base.cycle).max() else { return };
+        let Some(read_key) = self.group.read_level_key(base_cache) else { return };
+        let mut slots = self.cycle_slots.remove(&read_key).unwrap_or_default();
+        slots.resize(slots.len().max(last_cycle as usize + 1), None);
+        for base in bases {
+            let slot = *slots[base.cycle as usize].get_or_insert_with(|| {
+                base_cache.values[Stratifier::Cycle.index()] =
+                    Some(CovariateValue::Int(base.cycle));
+                let key = self.group.key_from_cache(base_cache);
+                self.slot(key.expect("the read-level values and the cycle are set"))
+            });
+            self.accums[slot].add_base(base);
+        }
+        self.cycle_slots.insert(read_key, slots);
+    }
+
+    /// The counts of a key, which is added if it's new.
+    fn accum(&mut self, key: CovariateKey) -> &mut CombinedAccum {
+        let slot = self.slot(key);
+        &mut self.accums[slot]
+    }
+
+    /// The position in `accums` of a key, which is added if it's new.
+    fn slot(&mut self, key: CovariateKey) -> usize {
+        let next = self.accums.len();
+        let slot = *self.slots.entry(key).or_insert(next);
+        if slot == next {
+            self.accums.push(CombinedAccum::default());
+        }
+        slot
+    }
+}
+
+/// How often a group's key changes within a read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyChanges {
+    /// Every base of the read has the same key.
+    Never,
+    /// Only the cycle changes.
+    WithCycle,
+    /// Any base may have a different key.
+    WithBase,
 }
 
 /// Combined accumulator holding mismatch, indel, and overlap data for a single
@@ -1774,6 +1864,43 @@ struct CombinedAccum {
     mismatch: MismatchAccum,
     indel: IndelAccum,
     overlap: OverlapAccum,
+}
+
+impl CombinedAccum {
+    /// Count one aligned base.
+    fn add_base(&mut self, base: &AlignedBase) {
+        self.mismatch.total_bases += 1;
+        self.indel.total_bases += 1;
+        self.mismatch.error_bases += u64::from(base.is_error);
+        if let Some(mate) = base.mate {
+            self.overlap.overlapping_read_bases += 1;
+            if base.is_error {
+                match mate {
+                    MateBase::Ref => self.overlap.bases_mismatching_ref_and_mate += 1,
+                    MateBase::Read => self.overlap.bases_matching_mate_but_not_ref += 1,
+                    MateBase::Neither => self.overlap.bases_in_three_way_disagreement += 1,
+                }
+            }
+        }
+    }
+}
+
+/// An aligned base that passed the filters, compared with the reference and the mate.
+struct AlignedBase {
+    read_offset: u32,
+    ref_pos: u32,
+    cycle: u32,
+    is_error: bool,
+    /// What the mate's base matches, or `None` if the mate has no usable base here.
+    mate: Option<MateBase>,
+}
+
+/// What the mate's base matches, checking the reference first.
+#[derive(Clone, Copy)]
+enum MateBase {
+    Ref,
+    Read,
+    Neither,
 }
 
 /// Accumulates mismatch error counts for a single covariate bin.
