@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The `error` command no longer fails when its `--vcf` has no variants on a contig.** A VCF with no records on a contig that riker checks, or with no records at all, stopped the run with `region reference sequence does not exist in reference sequences`, because a VCF index lists only the contigs that have records. Nothing is masked on such a contig now, as was already the case for BCF. A contig without records is still an error if the VCF header does not declare it, as when the VCF says `1` and the BAM `chr1`, or when the VCF has no `##contig` lines.
+
 ## [0.5.1] - 2026-12-16
 
 ### Added

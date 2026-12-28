@@ -11,6 +11,7 @@ use riker_lib::commands::error::{
     OVERLAP_SUFFIX, OverlappingMismatchMetric,
 };
 use riker_lib::test_support::{BedBuilder, FastaBuilder, VcfBuilder, coord_builder, pair, read};
+use tempfile::NamedTempFile;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -1148,4 +1149,42 @@ fn test_vcf_masks_insertion_at_variant_anchor() {
     let masked_rows = indel_rows(&masked);
     let all = all_indel(&masked_rows);
     assert_eq!(all.num_insertions, 0, "an insertion anchored at a known-variant site is excluded");
+}
+
+/// A BAM with one mismatch on each of `chr1` and `chr2`, both at 1-based position 101,
+/// and a reference for it.
+fn mismatch_on_two_contigs() -> (NamedTempFile, NamedTempFile) {
+    let bases = b"ACGT".repeat(250);
+    let fasta = FastaBuilder::new().contig("chr1", bases.clone()).contig("chr2", bases);
+    let mut sam = coord_builder(&[("chr1", 1000), ("chr2", 1000)]);
+    sam.add(read().at("chr1", 101).len(10).matching_ref(&fasta).sub(0, b'G'));
+    sam.add(read().at("chr2", 101).len(10).matching_ref(&fasta).sub(0, b'G'));
+    (sam.to_temp_indexed_bam().unwrap(), fasta.to_temp_fasta().unwrap())
+}
+
+#[test]
+fn test_vcf_contig_without_records_is_not_masked() {
+    let (bam, ref_file) = mismatch_on_two_contigs();
+    let mut vcf = VcfBuilder::with_contigs(&[("chr1", 1000), ("chr2", 1000)]);
+    vcf.add("chr2", 101, "A").alt("G");
+    let vcf_file = vcf.to_temp_vcf().unwrap();
+
+    let options = ErrorOptions { vcf: Some(vcf_file.path().to_path_buf()), ..opts() };
+    let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+    let all = all_mismatch(&rows);
+    assert_eq!(all.total_bases, 19, "only the variant on chr2 is masked");
+    assert_eq!(all.error_bases, 1, "the mismatch on chr1 still counts");
+}
+
+#[test]
+fn test_vcf_without_any_records_masks_nothing() {
+    let (bam, ref_file) = mismatch_on_two_contigs();
+    let vcf = VcfBuilder::with_contigs(&[("chr1", 1000), ("chr2", 1000)]);
+    let vcf_file = vcf.to_temp_vcf().unwrap();
+
+    let options = ErrorOptions { vcf: Some(vcf_file.path().to_path_buf()), ..opts() };
+    let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+    let all = all_mismatch(&rows);
+    assert_eq!(all.total_bases, 20);
+    assert_eq!(all.error_bases, 2);
 }
