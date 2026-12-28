@@ -1182,16 +1182,16 @@ fn test_read_past_empty_interval_is_counted() {
     let bam = sam.to_temp_indexed_bam().unwrap();
     let bed = BedBuilder::new()
         .interval("chr1", 100, 100)
-        .interval("chr1", 120, 160)
+        .interval("chr1", 139, 160)
         .to_temp_bed()
         .unwrap();
 
     let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
     let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
-    assert_eq!(all_mismatch(&rows).total_bases, 20);
+    assert_eq!(all_mismatch(&rows).total_bases, 1);
 }
 
-/// A contig name can end in a colon and digits, like the HLA contigs of hg38.
+/// A contig name can contain colons, like the HLA contigs of hg38.
 #[test]
 fn test_contig_name_with_colons() {
     let name = "HLA-A*01:01:01:01";
