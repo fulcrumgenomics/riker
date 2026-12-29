@@ -1,5 +1,6 @@
 mod helpers;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use helpers::read_metrics_tsv;
@@ -330,6 +331,59 @@ fn test_min_bq_filter() {
     assert_eq!(all_row.total_bases, 5);
 }
 
+/// With `picard_compat`, bases past the end of the FASTA's contig count as errors, up to the length of
+/// the contig in the BAM header.
+#[test]
+fn test_picard_compat_past_end_of_fasta() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 2000)]);
+    sam.add(read().at("chr1", 1501).len(10));
+    sam.add(read().at("chr1", 1996).len(10));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    for (picard_compat, expected) in [(false, 0), (true, 15)] {
+        let options = ErrorOptions { picard_compat, ..opts() };
+        let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+        let errors: u64 =
+            rows.iter().filter(|r| r.stratifier == "all").map(|r| r.error_bases).sum();
+        assert_eq!(errors, expected, "picard_compat: {picard_compat}");
+    }
+}
+
+/// A base with exactly the minimum quality is counted.
+#[test]
+fn test_min_bq_is_inclusive() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 101).quals(vec![19, 20, 21]).len(3).matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    let options = ErrorOptions { min_bq: 20, ..opts() };
+    let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+    assert_eq!(all_mismatch(&rows).total_bases, 2);
+}
+
+/// An N in the mate isn't an overlapping base.
+#[test]
+fn test_n_in_mate_is_not_overlapping() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(pair("pair").at("chr1", 101, 101).len(10).matching_ref(&fasta).r2(|r| r.sub(5, b'N')));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    let prefix = run(bam.path(), ref_file.path(), vec![]);
+    assert_eq!(all_mismatch(&mismatch_rows(&prefix)).total_bases, 19);
+    let overlaps = overlap_rows(&prefix);
+    let all = overlaps.iter().find(|r| r.stratifier == "all").unwrap();
+    assert_eq!(all.overlapping_read_bases, 18);
+}
+
 #[test]
 fn test_n_bases_excluded() {
     let fasta = reference();
@@ -470,6 +524,130 @@ fn test_stratify_by_cycle() {
     let cycle3 = mm.iter().find(|r| r.stratifier == "cycle" && r.covariate == "3").unwrap();
     // Both reads contribute a mismatch at cycle 3
     assert_eq!(cycle3.error_bases, 2);
+}
+
+/// Every count of a stratifier, by its covariates.
+fn counts(prefix: &Path, stratifier: &str) -> BTreeMap<Vec<String>, [u64; 11]> {
+    let mut counts = BTreeMap::<_, [u64; 11]>::new();
+    let key = |covariate: &str| covariate.split(',').map(String::from).collect::<Vec<_>>();
+    for r in mismatch_rows(prefix).iter().filter(|r| r.stratifier == stratifier) {
+        let row = counts.entry(key(&r.covariate)).or_default();
+        row[..2].copy_from_slice(&[r.total_bases, r.error_bases]);
+    }
+    for r in overlap_rows(prefix).iter().filter(|r| r.stratifier == stratifier) {
+        let row = counts.entry(key(&r.covariate)).or_default();
+        row[2..6].copy_from_slice(&[
+            r.overlapping_read_bases,
+            r.bases_mismatching_ref_and_mate,
+            r.bases_matching_mate_but_not_ref,
+            r.bases_in_three_way_disagreement,
+        ]);
+    }
+    for r in indel_rows(prefix).iter().filter(|r| r.stratifier == stratifier) {
+        let row = counts.entry(key(&r.covariate)).or_default();
+        row[6..].copy_from_slice(&[
+            r.total_bases,
+            r.num_insertions,
+            r.num_inserted_bases,
+            r.num_deletions,
+            r.num_deleted_bases,
+        ]);
+    }
+    counts
+}
+
+/// Add up the counts of the rows that have the same covariates at `keep`.
+fn sum_by(
+    counts: &BTreeMap<Vec<String>, [u64; 11]>,
+    keep: &[usize],
+) -> BTreeMap<Vec<String>, [u64; 11]> {
+    let mut sums = BTreeMap::<_, [u64; 11]>::new();
+    for (key, row) in counts {
+        let sum = sums.entry(keep.iter().map(|&i| key[i].clone()).collect()).or_default();
+        for (sum, count) in sum.iter_mut().zip(row) {
+            *sum += count;
+        }
+    }
+    sums
+}
+
+/// Groups whose key changes never, with the cycle, or with the base all count the same bases.
+#[test]
+fn test_groups_agree_with_each_other() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+    let quals = |len: usize| [25, 26, 27].into_iter().cycle().take(len).collect::<Vec<u8>>();
+
+    // The later reads are longer, so new cycles are seen after the first reads.
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(
+        pair("short")
+            .at("chr1", 101, 106)
+            .len(10)
+            .quals(quals(10))
+            .matching_ref(&fasta)
+            .r1(|r| r.sub(6, b'T').sub(8, b'C'))
+            .r2(|r| r.sub(1, b'T').sub(3, b'T')),
+    );
+    sam.add(
+        pair("indels")
+            .at("chr1", 201, 211)
+            .cigar("3S12M2I6M3D7M")
+            .quals(quals(30))
+            .matching_ref(&fasta)
+            .r2(|r| r.sub(20, b'N')),
+    );
+    sam.add(
+        pair("long")
+            .at("chr1", 301, 341)
+            .len(60)
+            .quals(quals(60))
+            .matching_ref(&fasta)
+            .r1(|r| r.sub(45, b'G')),
+    );
+    let bam = sam.to_temp_indexed_bam().unwrap();
+    let groups = [
+        "read_num",
+        "read_num,cycle",
+        "cycle,read_num",
+        "read_num,bq",
+        "read_num,cycle,bq",
+        "bq,cycle",
+    ];
+
+    for picard_compat in [false, true] {
+        let stratify_by = groups.map(String::from).to_vec();
+        let options = ErrorOptions { stratify_by, picard_compat, ..opts() };
+        let prefix = run_opts(bam.path(), ref_file.path(), options);
+        let [read_num, by_cycle, cycle_first, by_bq, by_cycle_and_bq, bq_first] =
+            groups.map(|group| counts(&prefix, group));
+        let all: Vec<_> = counts(&prefix, "all").into_values().collect();
+
+        assert_eq!(sum_by(&by_cycle_and_bq, &[0, 1]), by_cycle);
+        assert_eq!(sum_by(&by_cycle_and_bq, &[0, 2]), by_bq);
+        assert_eq!(sum_by(&by_cycle_and_bq, &[2, 1]), bq_first);
+        assert_eq!(sum_by(&cycle_first, &[1, 0]), by_cycle);
+        assert_eq!(sum_by(&by_cycle, &[0]), read_num);
+        assert_eq!(sum_by(&by_bq, &[0]), read_num);
+        assert_eq!(sum_by(&read_num, &[]).into_values().collect::<Vec<_>>(), all);
+        assert!(all[0].iter().all(|&count| count > 0), "a count was never tested: {all:?}");
+    }
+}
+
+/// A read without a read number is left out of the groups that need one, but not of `all`.
+#[test]
+fn test_unpaired_read_is_left_out_of_read_num() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 101).len(10).matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    let groups = ["read_num", "read_num,cycle", "read_num,bq"].map(String::from).to_vec();
+    let rows = mismatch_rows(&run(bam.path(), ref_file.path(), groups));
+    assert_eq!(rows.len(), 1);
+    assert_eq!(all_mismatch(&rows).total_bases, 10);
 }
 
 #[test]
@@ -1148,6 +1326,86 @@ fn test_deletion_starting_before_interval_is_counted() {
         let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
         let rows = indel_rows(&run_opts(bam.path(), ref_file.path(), options));
         assert_eq!(all_indel(&rows).num_deletions, deletions, "interval {start}-{end}");
+    }
+}
+
+/// An indel after bases outside the intervals still has the right cycle.
+#[test]
+fn test_cycle_of_deletion_after_bases_outside_interval() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    // Deletes 0-based positions 110 to 113.
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 101).cigar("10M4D8M").matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+    let bed = BedBuilder::new().interval("chr1", 112, 200).to_temp_bed().unwrap();
+
+    let options = ErrorOptions {
+        intervals: Some(bed.path().to_path_buf()),
+        stratify_by: vec!["cycle".to_string()],
+        ..opts()
+    };
+    let rows = indel_rows(&run_opts(bam.path(), ref_file.path(), options));
+    let by_cycle = |f: fn(&IndelMetric) -> u64| {
+        let rows = rows.iter().filter(|r| r.stratifier == "cycle" && f(r) > 0);
+        let mut cycles: Vec<u32> = rows.map(|r| r.covariate.parse().unwrap()).collect();
+        cycles.sort_unstable();
+        cycles
+    };
+    assert_eq!(by_cycle(|r| r.num_deletions), [10]);
+    assert_eq!(by_cycle(|r| r.total_bases), (11..=18).collect::<Vec<_>>());
+}
+
+/// The cycles of a reverse read count down across a deletion, and the deletion has the cycle and the
+/// quality of the base before it.
+#[test]
+fn test_cycles_of_reverse_read_with_deletion() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(
+        read()
+            .at("chr1", 101)
+            .cigar("10M4D8M")
+            .quals((20..38).collect::<Vec<u8>>())
+            .matching_ref(&fasta)
+            .sub(12, b'N')
+            .reverse(),
+    );
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    let groups = ["cycle", "bq"].map(String::from).to_vec();
+    let prefix = run(bam.path(), ref_file.path(), groups);
+    let cycles = counts(&prefix, "cycle").into_keys().map(|key| key[0].parse::<u32>().unwrap());
+    let cycles: BTreeSet<_> = cycles.collect();
+    assert_eq!(cycles, (1..=18).filter(|&cycle| cycle != 6).collect(), "the N is at cycle 6");
+
+    let rows = indel_rows(&prefix);
+    let deletion = |stratifier: &str| {
+        let row = rows.iter().find(|r| r.stratifier == stratifier && r.num_deletions > 0);
+        row.unwrap().covariate.clone()
+    };
+    assert_eq!(deletion("cycle"), "9");
+    assert_eq!(deletion("bq"), "29");
+}
+
+/// An interval of one base counts the first or the last base of a read.
+#[test]
+fn test_interval_of_one_base() {
+    let fasta = reference();
+    let ref_file = fasta.to_temp_fasta().unwrap();
+
+    let mut sam = coord_builder(&[("chr1", 1000)]);
+    sam.add(read().at("chr1", 101).len(10).matching_ref(&fasta));
+    let bam = sam.to_temp_indexed_bam().unwrap();
+
+    for start in [100, 109] {
+        let bed = BedBuilder::new().interval("chr1", start, start + 1).to_temp_bed().unwrap();
+        let options = ErrorOptions { intervals: Some(bed.path().to_path_buf()), ..opts() };
+        let rows = mismatch_rows(&run_opts(bam.path(), ref_file.path(), options));
+        assert_eq!(all_mismatch(&rows).total_bases, 1, "interval at {start}");
     }
 }
 
